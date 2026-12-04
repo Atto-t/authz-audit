@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "authz-audit"
+version = "0.1.0"
+description = "AST + LLM static security auditing tool for detecting missing authorization (BFLA / IDOR / CWE-862) in Python Web APIs."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Atto-t" }]
+keywords = ["security", "sast", "fastapi", "django", "flask", "bfla", "idor", "cwe-862", "llm", "ast"]
+dependencies = [
+    "requests>=2.31.0",
+    "pydantic>=2.0.0",
+    "openai>=1.30.0",
+]
+
+[project.optional-dependencies]
+local-llm = [
+    "torch",
+    "transformers",
+    "peft",
+    "bitsandbytes",
+    "accelerate",
+]
+
+[project.scripts]
+authz-audit = "authz_audit.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

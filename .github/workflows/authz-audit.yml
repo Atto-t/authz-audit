@@ -1,0 +1,44 @@
+name: Authorization Security Audit
+
+on:
+  pull_request:
+    paths:
+      - "**/*.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  authz-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install authz-audit
+        run: pip install git+[https://github.com/Atto-t/authz-audit.git](https://github.com/Atto-t/authz-audit.git)
+
+      - name: Run authz-audit scan
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          authz-audit scan . \
+            --model gpt-4o-mini \
+            --recent-days 30 \
+            --sarif authz-audit.sarif \
+            --output-dir audit_output
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: always() && hashFiles('authz-audit.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: authz-audit.sarif
