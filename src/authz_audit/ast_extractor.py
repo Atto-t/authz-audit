@@ -1,9 +1,10 @@
 """
-AST Endpoint Extractor & DI Auth-Chain Analyzer (v0.1.0)
+AST Endpoint Extractor & DI Auth-Chain Analyzer (v0.1.1)
 
 Extracts Python Web API endpoints (FastAPI, Flask, Django/DRF, Starlette, etc.),
-resolves 2-hop dependency-injection authorization chains, and builds
-ResourceComparisonBundle objects for LLM verification.
+resolves 2-hop dependency-injection authorization chains, detects global middleware
+(e.g., Django 5.1+ LoginRequiredMiddleware, DRF DEFAULT_PERMISSION_CLASSES), and
+builds ResourceComparisonBundle objects for LLM verification.
 """
 
 from __future__ import annotations
@@ -147,8 +148,21 @@ class PrecisionWebASTAnalyzer:
         r"desktop_principal|browser_user|settings_admin|verify_proxy_hmac|"
         r"management_endpoint_wrapper|login_required|pga_login_required|roles_required|permission_required|"
         r"rbac_permission_required|console_account_admission|edit_permission_required|requires\s*\(|"
-        r"setup_required|login_or_token_required|admin_required|check_precondition|get_verified_user|IsAuthenticated)",
+        r"setup_required|login_or_token_required|admin_required|check_precondition|get_verified_user|IsAuthenticated|"
+        r"user_passes_test|staff_member_required|IsAdminUser)",
         re.I,
+    )
+    DJANGO_OPT_OUT_RE = re.compile(
+        r"(@\s*login_not_required\b|\blogin_required\s*=\s*False\b|permission_classes\s*=\s*\[[^\]]*AllowAny)",
+        re.I,
+    )
+    DJANGO_MIDDLEWARE_RE = re.compile(
+        r"MIDDLEWARE\s*[\+=]*\s*[\[\(][\s\S]{0,4000}?LoginRequiredMiddleware",
+        re.S,
+    )
+    DRF_DEFAULT_PERM_RE = re.compile(
+        r"['\"]DEFAULT_PERMISSION_CLASSES['\"]\s*:\s*(\[[^\]]+\]|\([^\)]+\))",
+        re.S,
     )
 
     def __init__(
@@ -162,6 +176,7 @@ class PrecisionWebASTAnalyzer:
         self.pinpoint_files = [p.strip("/") for p in (pinpoint_files or [])]
         self.recent_files = recent_files
         self.local_only_suspected = detect_local_only_repo(self.repo_path)
+        self.django_login_required_middleware = False
         self.global_functions: Dict[str, str] = {}
         self.di_auth_functions: Set[str] = set()
         self.class_hierarchy_guards: Dict[str, str] = {}
@@ -187,7 +202,7 @@ class PrecisionWebASTAnalyzer:
         ]
         self.stats["total_py"] = len(all_py_files)
 
-        # Pass 1: Collect helper functions, global hooks, and class-level guards
+        # Pass 1: Collect helper functions, global hooks, middleware, and class-level guards
         for fp in all_py_files:
             self._collect_global_context(fp)
 
@@ -221,7 +236,7 @@ class PrecisionWebASTAnalyzer:
             self._extract_endpoints(fp)
 
         self.stats["total_endpoints"] = len(self.endpoints)
-        global_summary = "\n".join(self.global_auth_hooks[:6]) if self.global_auth_hooks else "None"
+        global_summary = "\n".join(self.global_auth_hooks[:8]) if self.global_auth_hooks else "None"
 
         grouped = defaultdict(list)
         for ep in self.endpoints:
@@ -280,11 +295,32 @@ class PrecisionWebASTAnalyzer:
         try:
             source = file_path.read_text(encoding="utf-8", errors="ignore")
             rel_fp = str(file_path.relative_to(self.repo_path)).replace("\\", "/")
+
             for inc in re.findall(r"include_router\s*\(([^)]*dependencies\s*=\s*\[[^\]]+\][^)]*)\)", source, re.S):
                 clean_inc = re.sub(r"\s+", " ", inc.strip())
                 if len(clean_inc) < 200:
                     self.parent_router_guards.append(f"Parent_IncludeRouter: {clean_inc}")
-            if re.search(r"(before_request|add_middleware|DEFAULT_PERMISSION_CLASSES)", source):
+
+            # Django 5.1+ LoginRequiredMiddleware detection (default-authenticated unless @login_not_required)
+            if "LoginRequiredMiddleware" in source and self.DJANGO_MIDDLEWARE_RE.search(source):
+                self.django_login_required_middleware = True
+                note = (
+                    f"[Django 5.1+ LoginRequiredMiddleware enabled in {rel_fp}] "
+                    "Views require authentication by default unless opted out via @login_not_required or login_required=False. "
+                    "Do NOT flag missing authentication alone; still verify role/admin authorization (BFLA) and ownership checks (IDOR)."
+                )
+                if note not in self.global_auth_hooks:
+                    self.global_auth_hooks.insert(0, note)
+
+            # DRF DEFAULT_PERMISSION_CLASSES detection
+            if "DEFAULT_PERMISSION_CLASSES" in source:
+                for m in self.DRF_DEFAULT_PERM_RE.finditer(source):
+                    perms = re.sub(r"\s+", " ", m.group(1).strip())[:180]
+                    note = f"[DRF DEFAULT_PERMISSION_CLASSES in {rel_fp}] {perms}"
+                    if note not in self.global_auth_hooks:
+                        self.global_auth_hooks.append(note)
+
+            if re.search(r"(before_request|add_middleware)", source):
                 for m in re.finditer(r"@(?:app|blueprint|self)\.before_request\s*\ndef\s+(\w+)\s*\([^)]*\):([\s\S]{1,300})", source):
                     hook_body = re.sub(r"\s+", " ", m.group(2).strip())[:180]
                     self.global_auth_hooks.append(f"[Global before_request in {rel_fp}] def {m.group(1)}: {hook_body}")
@@ -370,7 +406,7 @@ class PrecisionWebASTAnalyzer:
                 class_decs = [ast.get_source_segment(source, d) or "" for d in node.decorator_list]
                 class_decs.append(f"Inherited_Base_Classes: {cname}({base_str})")
                 class_src = ast.get_source_segment(source, node) or ""
-                perm_match = re.findall(r"((?:permission_classes|authentication_classes|decorators)\s*=\s*[^\n]+)", class_src)
+                perm_match = re.findall(r"((?:permission_classes|authentication_classes|decorators|login_required)\s*=\s*[^\n]+)", class_src)
 
                 inherited_guards = {}
                 for b_name in bases:
@@ -458,7 +494,13 @@ class PrecisionWebASTAnalyzer:
         called_helpers = prioritize_helpers(raw_helpers, limit=5)
 
         joined_guard_signals = " ".join(other_decs) + " " + route_dec + " " + controller_code[:450]
-        has_guard = has_di_chain_auth or bool(self.EXPLICIT_AUTH_RE.search(joined_guard_signals))
+        is_explicit_opt_out = bool(self.DJANGO_OPT_OUT_RE.search(joined_guard_signals))
+        if is_explicit_opt_out:
+            other_decs.append("Auth_OptOut: Explicit public opt-out (@login_not_required / login_required=False / AllowAny)")
+
+        has_guard = (not is_explicit_opt_out) and (
+            has_di_chain_auth or bool(self.EXPLICIT_AUTH_RE.search(joined_guard_signals))
+        )
 
         ep_context = EndpointContext(
             file_path=str(file_path.relative_to(self.repo_path)).replace("\\", "/"),

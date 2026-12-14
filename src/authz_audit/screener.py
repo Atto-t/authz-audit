@@ -113,7 +113,7 @@ AUTH_IDENTIFIERS: Set[str] = {
     "require_permission", "require_role", "requires_auth", "jwt_required",
     "authenticated", "verify_token", "validate_token", "authorize", "user_api_key_auth",
     "get_user_id", "get_current_tenant", "verify_api_key", "setup_required",
-    "account_initialization_required", "validate_app_token", "api_key_required",
+    "account_initialization_required", "validate_app_token", "api_key_required","LoginRequiredMiddleware",
 }
 
 TENANT_RESOURCE_IDENTIFIERS: Set[str] = {
